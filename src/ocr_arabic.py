@@ -108,7 +108,16 @@ def ocr_page(page):
     # real print is dark; text showing through from the back of the sheet is
     # light grey -- a fixed ceiling on the threshold keeps it out
     t, _ = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    binar = np.where(norm < min(t, 155), 0, 255).astype(np.uint8)
+    binar = np.where(norm < _pick_threshold(norm, t), 0, 255).astype(np.uint8)
+    # printed rules and dotted answer lines are taken out before reading the
+    # text (they touch the letters and spoil recognition); they are redrawn later
+    k = 72.0 / DPI
+    lmask = np.zeros(binar.shape, np.uint8)
+    rules = _rules(binar, k, lmask)
+    dots = _dotted_lines(binar, k, lmask)
+    if lmask.any():
+        binar = binar.copy()
+        binar[cv2.dilate(lmask, np.ones((3, 3), np.uint8)) > 0] = 255
     api = _api()
     api.SetImage(Image.fromarray(binar))
     tsv = api.GetTSVText(0)
@@ -137,8 +146,11 @@ def ocr_page(page):
             continue
         groups.setdefault(key, []).append((word, x, y, w, h, conf))
     raw, junk = [], []
+    wordlists = []
     for key in sorted(groups):
-        ws = _good_words(groups[key])
+        wordlists += _split_rows(groups[key])
+    for ws in wordlists:
+        ws = _good_words(ws)
         if not ws:
             continue
         conf = sum(c for *_, c in ws) / len(ws)
@@ -160,7 +172,9 @@ def ocr_page(page):
         base = bottoms[len(bottoms) // 2]
         ink = float((binar[y0:y1, x0:x1] < 128).mean()) if y1 > y0 and x1 > x0 else 0.0
         raw.append({"t": t, "box": (x0, y0, x1, y1), "base": base, "ink": ink, "conf": conf})
-    raw += _second_pass(api, binar, [r["box"] for r in raw])
+    hs = sorted(r["box"][3] - r["box"][1] for r in raw if len(r["t"]) > 20)
+    line_h = hs[len(hs) // 2] if len(hs) >= 3 else 10 ** 6
+    raw += _second_pass(api, binar, [r["box"] for r in raw], line_h)
     tables = _find_tables(norm)
     # a frame around another table is not a table itself
     tables = [t for t in tables if not any(o is not t and t.bx0 <= o.bx0 + 5 and o.bx1 <= t.bx1 + 5 and
@@ -182,6 +196,47 @@ def ocr_page(page):
         for t in tables:
             raw += t.read
     raw = _join_same_row(raw)
+    # a "picture" that is really bold text the page read missed (a heading on
+    # a dark photo): read it; if it is clearly Arabic text, it stays text
+    added = []
+    cands = _picture_areas(norm, sat, [r["box"] for r in raw], 1.0, grey)
+    cands = cands + [j for j in _merge_boxes(junk, 10) if not any(
+        c[0] <= j[0] and j[2] <= c[2] and c[1] <= j[1] and j[3] <= c[3] for c in cands)]
+    for p in cands:
+        px0, py0, px1, py1 = (int(v) for v in p)
+        if any(min(py1, a["box"][3]) - max(py0, a["box"][1]) > 0.5 * (py1 - py0) and
+               min(px1, a["box"][2]) > max(px0, a["box"][0]) for a in added):
+            continue           # already read with a neighbour
+        if (px1 - px0) * (py1 - py0) > 0.4 * binar.size:
+            continue
+        # read the whole printed row(s) it sits in: a word alone reads badly
+        Hh, Ww = binar.shape
+        band = binar[py0:py1, int(0.05 * Ww):int(0.95 * Ww)] < 128
+        cols = np.nonzero(band.sum(axis=0) > 1)[0]
+        if len(cols):
+            px0 = min(px0, int(0.05 * Ww) + int(cols[0]))
+            px1 = max(px1, int(0.05 * Ww) + int(cols[-1]) + 1)
+        rows = _read_region(api, binar, px0, py0, px1 - px0, py1 - py0, line_h)
+        words = [w for r in rows for w in r]
+        ar = sum(len(w[0]) for w in words if _ARABIC.search(w[0]))
+        conf = sum(w[5] for w in words) / len(words) if words else 0
+        cover = sum(w[3] * w[4] for w in words) / max(1, (px1 - px0) * (py1 - py0))
+        if ar >= 6 and conf >= 75 and cover >= 0.3:
+            for r in rows:
+                _add_second(added, r, binar)
+    if added:
+        def covered(r):
+            for a in added:
+                ox = min(r["box"][2], a["box"][2]) - max(r["box"][0], a["box"][0])
+                oy = min(r["box"][3], a["box"][3]) - max(r["box"][1], a["box"][1])
+                if ox > 0.5 * (r["box"][2] - r["box"][0]) and oy > 0.5 * (r["box"][3] - r["box"][1]):
+                    return True
+            return False
+        raw = _join_same_row([r for r in raw if not covered(r)] + added)
+        # scraps first read there are now explained by the text
+        junk = [j for j in junk if not any(
+            min(j[2], a["box"][2]) > max(j[0], a["box"][0]) and min(j[3], a["box"][3]) > max(j[1], a["box"][1])
+            for a in added)]
     # sizes: line box height -> point size (Arabic line boxes are ~1.45 em
     # tall), checked against the line's width per letter: a box made taller by
     # marks or a stain must not give a size that would no longer fit the line
@@ -212,13 +267,12 @@ def ocr_page(page):
                       "top": y0 * k, "bottom": y1 * k, "size": size, "ocr": True,
                       "hsize": r["hsize"], "bold": bold})
     _even_sizes(lines)
-    rules = _rules(binar, k)
     for t in tables:
         t.to_points(k)
     rules = [r for r in rules if not any(t.bbox[0] - 3 <= r[0] and r[2] <= t.bbox[2] + 3 and
                                          t.bbox[1] - 3 <= r[1] and r[3] <= t.bbox[3] + 3 for t in tables)]
     pictures = _picture_areas(norm, sat, [r["box"] for r in raw] +
-                              [(int(t.bx0), int(t.by0), int(t.bx1), int(t.by1)) for t in tables], k)
+                              [(int(t.bx0), int(t.by0), int(t.bx1), int(t.by1)) for t in tables], k, grey)
     pictures = _merge_junk(pictures, junk, k)
     pictures = _merge_boxes(pictures, 25)
     # short labels around a picture (captions of a diagram) belong to it
@@ -230,6 +284,8 @@ def ocr_page(page):
             near = None
             if len(l["text"].split()) <= 4:
                 for i, p in enumerate(pictures):
+                    if p[2] - p[0] < 40 or p[3] - p[1] < 40:
+                        continue           # too small to have captions
                     if (l["x0"] < p[2] + 30 and l["x1"] > p[0] - 30 and
                             l["top"] < p[3] + 30 and l["bottom"] > p[1] - 30):
                         near = i
@@ -249,7 +305,12 @@ def ocr_page(page):
     lines.sort(key=lambda l: (l["y"], -l["x1"]))
     rules = [r for r in rules if not any(p[0] - 2 <= r[0] and r[2] <= p[2] + 2 and p[1] - 2 <= r[1] and r[3] <= p[3] + 2
                                          for p in pictures)]
-    return lines, pictures + [("rule",) + r for r in rules] + [("table", t) for t in tables]
+    dots = [r for r in dots if not any(t.bbox[0] - 3 <= r[0] and r[2] <= t.bbox[2] + 3 and
+                                       t.bbox[1] - 3 <= r[1] and r[3] <= t.bbox[3] + 3 for t in tables)
+            and not any(p[0] - 2 <= r[0] and r[2] <= p[2] + 2 and p[1] - 2 <= r[1] and r[3] <= p[3] + 2
+                        for p in pictures)]
+    return (lines, pictures + [("rule",) + r for r in rules] + [("dots",) + r for r in dots]
+            + [("table", t) for t in tables])
 
 
 _LATIN = re.compile(r"[A-Za-z]")
@@ -296,7 +357,8 @@ def _is_junk(t, conf, ws):
 def _merge_junk(pictures, junk, k):
     """Unreadable lines that cluster together (labels inside a diagram, a
     photo) become a picture area; a lone one is noise and is dropped."""
-    boxes = [(x0 * k, y0 * k, x1 * k, y1 * k) for x0, y0, x1, y1 in junk]
+    # scraps read off a rule or an edge (a thin sliver) are not picture content
+    boxes = [(x0 * k, y0 * k, x1 * k, y1 * k) for x0, y0, x1, y1 in junk if (y1 - y0) * k >= 6]
     pics = [list(p) for p in pictures]
     for b in boxes:
         for p in pics:
@@ -463,7 +525,7 @@ def _join_same_row(raw):
         h = r["box"][3] - r["box"][1]
         for o in ([] if r.get("cell") else out):
             oh = o["box"][3] - o["box"][1]
-            if o.get("cell") or abs(o["base"] - r["base"]) > 0.35 * max(h, oh):
+            if o.get("cell") or abs(o["base"] - r["base"]) > 0.3 * min(h, oh):
                 continue
             gap = max(o["box"][0] - r["box"][2], r["box"][0] - o["box"][2])
             if gap > 2.5 * max(h, oh):
@@ -480,7 +542,7 @@ def _join_same_row(raw):
     return out
 
 
-def _second_pass(api, binar, boxes):
+def _second_pass(api, binar, boxes, line_h=60):
     """Text Tesseract's page layout skipped (often a big bold heading taken for
     a picture): read each leftover patch of ink as a line of its own."""
     import numpy as np
@@ -502,47 +564,115 @@ def _second_pass(api, binar, boxes):
         dens = ink[y:y + h, x:x + w].mean()
         if dens < 0.06:
             continue
-        cx0, cy0 = max(0, x - 8), max(0, y - 8)
-        crop = binar[cy0:min(H, y + h + 8), cx0:min(W, x + w + 8)]
-        # big type (headings) reads far better shrunk to normal text height
-        sc = min(1.0, 55.0 / max(1, h - 8))
-        if sc < 1.0:
-            crop = cv2.resize(crop, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
-        crop = cv2.copyMakeBorder(crop, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
-        api.SetPageSegMode(tesserocr.PSM.SINGLE_LINE if h < 140 or sc < 1.0 else tesserocr.PSM.SINGLE_BLOCK)
-        api.SetImage(Image.fromarray(crop))
+        best = _read_region(api, binar, x, y, w, h, line_h)
+        for ws in best:
+            _add_second(out, ws, binar)
+    return out
+
+
+def _bands(ink):
+    """Number of separate rows of ink (lines of text) in a patch."""
+    prof = ink.sum(axis=1) > max(2, 0.01 * ink.shape[1])
+    n, prev = 0, False
+    for v in prof:
+        if v and not prev:
+            n += 1
+        prev = v
+    return n
+
+
+def _split_rows(ws):
+    """On skewed photos Tesseract sometimes takes several printed lines for
+    one: split the words back into rows by their height on the page."""
+    if len(ws) < 4:
+        return [ws]
+    hs = sorted(w[4] for w in ws)
+    mh = hs[len(hs) // 2]
+    y0 = min(w[2] for w in ws)
+    y1 = max(w[2] + w[4] for w in ws)
+    if y1 - y0 <= 2.2 * mh:
+        return [ws]
+    rows = []
+    for w in sorted(ws, key=lambda w: w[2] + w[4] / 2):
+        c = w[2] + w[4] / 2
+        if rows and c - rows[-1][-1] <= 0.6 * mh:
+            rows[-1][0].append(w)
+            rows[-1][-1] = c
+        else:
+            rows.append([[w], c])
+    # keep each row's words in the order Tesseract gave them (reading order)
+    order = {id(w): i for i, w in enumerate(ws)}
+    return [sorted(r[0], key=lambda w: order[id(w)]) for r in rows]
+
+
+def _read_region(api, binar, x, y, w, h, line_h):
+    """Read one patch of the page on its own; returns word lists (rows)."""
+    import cv2
+    import tesserocr
+    from PIL import Image
+    H, W = binar.shape
+    cx0, cy0 = max(0, x - 8), max(0, y - 8)
+    crop = binar[cy0:min(H, y + h + 8), cx0:min(W, x + w + 8)]
+    # big type (headings) reads far better shrunk to normal text height
+    base = cv2.copyMakeBorder(crop, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
+    sc_line = min(1.0, 75.0 / max(1, h - 8))
+    line_crop = base if sc_line >= 1.0 else cv2.copyMakeBorder(
+        cv2.resize(crop, None, fx=sc_line, fy=sc_line, interpolation=cv2.INTER_AREA),
+        20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
+    # taller than a text line: try it as a block of lines first; a big
+    # title reads better shrunk, as one line or as "a few words"
+    tries = []
+    if h > 1.8 * line_h or (h >= 140 and sc_line >= 1.0):
+        tries.append((tesserocr.PSM.SINGLE_BLOCK, base, 1.0))
+    tries += [(tesserocr.PSM.SINGLE_LINE, line_crop, sc_line), (tesserocr.PSM.SINGLE_WORD, line_crop, sc_line)]
+    best = []
+    for mode, img, sc in tries:
+        api.SetPageSegMode(mode)
+        api.SetImage(Image.fromarray(img))
         tsv = api.GetTSVText(0)
-        api.SetPageSegMode(tesserocr.PSM.AUTO)
-        ws = []
+        lines_ = {}
         for row in tsv.splitlines():
             f = row.split("\t")
             if len(f) >= 12 and f[0] == "5" and f[11].strip():
                 try:
                     bx, by, bw, bh = (int(v) for v in f[6:10])
-                    ws.append((f[11], int((bx - 20) / sc) + cx0, int((by - 20) / sc) + cy0,
-                               int(bw / sc), int(bh / sc), float(f[10])))
+                    lines_.setdefault((f[2], f[3], f[4]), []).append(
+                        (f[11], int((bx - 20) / sc) + cx0, int((by - 20) / sc) + cy0,
+                         int(bw / sc), int(bh / sc), float(f[10])))
                 except ValueError:
                     pass
-        ws = _good_words(ws)
-        if not ws:
-            continue
-        conf = sum(w[5] for w in ws) / len(ws)
-        t = _clean(" ".join(w[0] for w in ws))
-        if conf < 60 or not _ARABIC.search(t) or _is_junk(t, conf, ws):
-            continue
-        bx0 = min(w[1] for w in ws)
-        bx1 = max(w[1] + w[3] for w in ws)
-        by0 = min(w[2] for w in ws)
-        by1 = max(w[2] + w[4] for w in ws)
-        bottoms = sorted(w[2] + w[4] for w in ws)
-        out.append({"t": t, "box": (bx0, by0, bx1, by1), "base": bottoms[len(bottoms) // 2],
-                    "ink": float((binar[by0:by1, bx0:bx1] < 128).mean()), "conf": conf})
-    return out
+        got = [g for g in (_good_words(r) for _, v in sorted(lines_.items()) for r in _split_rows(v)) if g]
+        allw = [w for g in got for w in g]
+        if allw and (not best or sum(w[5] for w in allw) / len(allw) >
+                     sum(w[5] for g in best for w in g) / max(1, sum(len(g) for g in best))):
+            best = got
+        if allw and sum(w[5] for w in allw) / len(allw) >= 75:
+            break
+    api.SetPageSegMode(tesserocr.PSM.AUTO)
+
+    api.SetPageSegMode(tesserocr.PSM.AUTO)
+    return best
 
 
-def _rules(binar, k):
+def _add_second(out, ws, binar):
+    """One line read in the second pass, if it reads as real text."""
+    conf = sum(w[5] for w in ws) / len(ws)
+    t = _clean(" ".join(w[0] for w in ws))
+    if conf < 60 or not _ARABIC.search(t) or _is_junk(t, conf, ws):
+        return
+    bx0 = min(w[1] for w in ws)
+    bx1 = max(w[1] + w[3] for w in ws)
+    by0 = min(w[2] for w in ws)
+    by1 = max(w[2] + w[4] for w in ws)
+    bottoms = sorted(w[2] + w[4] for w in ws)
+    out.append({"t": t, "box": (bx0, by0, bx1, by1), "base": bottoms[len(bottoms) // 2],
+                "ink": float((binar[by0:by1, bx0:bx1] < 128).mean()), "conf": conf})
+
+
+def _rules(binar, k, mask=None):
     """Straight printed lines (under headings, frames, table borders):
-    [(x0, y0, x1, y1)] in points, each a thin horizontal or vertical bar."""
+    [(x0, y0, x1, y1)] in points, each a thin horizontal or vertical bar.
+    If mask (uint8 array) is given, the lines' pixels are marked in it."""
     import numpy as np
     import cv2
     ink = (binar < 128).astype(np.uint8)
@@ -560,6 +690,8 @@ def _rules(binar, k):
                 continue                     # slanted / curved (page edge)
             if not horiz and (bw > 3 * max(2, thick) + 6):
                 continue
+            if mask is not None:
+                mask[y:y + bh, x:x + bw] |= m[y:y + bh, x:x + bw]
             t = max(1.0, thick) * k
             if horiz:
                 yc = (y + bh / 2) * k
@@ -567,6 +699,34 @@ def _rules(binar, k):
             else:
                 xc = (x + bw / 2) * k
                 out.append((xc - t / 2, y * k, xc + t / 2, (y + bh) * k))
+    return out
+
+
+def _dotted_lines(binar, k, mask=None):
+    """Dotted lines (answer lines in exercise pages, leaders): rows of small
+    dots. [(x0, y0, x1, y1)] in points (their dots are marked in mask)."""
+    import numpy as np
+    import cv2
+    ink = (binar < 128).astype(np.uint8)
+    h, w = ink.shape
+    n, lab, st, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    small = np.zeros_like(ink)
+    keep = [i for i in range(1, n) if st[i][2] <= 14 and st[i][3] <= 14 and st[i][4] >= 3]
+    if len(keep) < 30:
+        return []
+    small[np.isin(lab, keep)] = 1
+    joined = cv2.morphologyEx(small, cv2.MORPH_CLOSE, np.ones((3, 31), np.uint8))
+    joined = cv2.morphologyEx(joined, cv2.MORPH_OPEN, np.ones((1, max(60, w // 6)), np.uint8))
+    m, _, s2, _ = cv2.connectedComponentsWithStats(joined, connectivity=8)
+    out = []
+    for i in range(1, m):
+        x, y, bw, bh, _ = (int(v) for v in s2[i])
+        if bh > 20:
+            continue
+        if mask is not None:
+            mask[max(0, y - 2):y + bh + 2, x:x + bw] |= small[max(0, y - 2):y + bh + 2, x:x + bw]
+        yc = (y + bh / 2) * k
+        out.append((x * k, yc - 0.6, (x + bw) * k, yc + 0.6))
     return out
 
 
@@ -588,6 +748,36 @@ def _merge_boxes(boxes, gap):
     return [tuple(b) for b in boxes]
 
 
+def _pick_threshold(norm, otsu):
+    """Ink threshold: low enough to keep show-through out, high enough for
+    dark or faded photos. A strip of the page is read at a few candidates and
+    the one giving the most confidently read text wins."""
+    import numpy as np
+    from PIL import Image
+    cands = sorted({int(min(otsu, 155)), int(min(otsu, 175)), int(otsu)})
+    if len(cands) == 1:
+        return cands[0]
+    h = norm.shape[0]
+    import cv2
+    strip = cv2.resize(norm[int(0.25 * h):int(0.65 * h)], None, fx=0.6, fy=0.6, interpolation=cv2.INTER_AREA)
+    api = _api()
+    best, score = cands[0], -1
+    for T in cands:
+        api.SetImage(Image.fromarray(np.where(strip < T, 0, 255).astype(np.uint8)))
+        sc = 0
+        for row in api.GetTSVText(0).splitlines():
+            f = row.split("\t")
+            if len(f) >= 12 and f[0] == "5" and f[11].strip():
+                try:
+                    if float(f[10]) >= 60 and _ARABIC.search(f[11]):
+                        sc += len(f[11])
+                except ValueError:
+                    pass
+        if sc > score * 1.05:            # prefer the lower (cleaner) threshold on a tie
+            best, score = T, sc
+    return best
+
+
 def _even_sizes(lines):
     """Snap sizes that are close to the page's common body size onto it, so a
     paragraph doesn't jump between 13.5 and 14.5 pt."""
@@ -603,26 +793,38 @@ def _even_sizes(lines):
             l["runs"][0][1] = (st[0], body, st[2], st[3], st[4])
 
 
-def _picture_areas(norm, sat, text_boxes, k):
+def _picture_areas(norm, sat, text_boxes, k, grey=None):
     """Areas of the page that are pictures rather than text: dark or coloured
-    ink that no text line explains, grouped into blocks."""
+    shapes that no text line explains, grouped into blocks. Measured against
+    the page's large-scale background (a filled shape is not "background")."""
     import numpy as np
     import cv2
     h, w = norm.shape
-    ink = ((norm < 150) | (sat > 70)).astype(np.uint8)
+    if grey is not None:
+        small = cv2.resize(grey, None, fx=0.125, fy=0.125, interpolation=cv2.INTER_AREA)
+        bg = cv2.resize(cv2.medianBlur(small, 51), (w, h)).astype(np.float32)
+        rel = grey.astype(np.float32) / np.maximum(bg, 1)
+        ink = ((rel < 0.82) | (sat > 70)).astype(np.uint8)
+    else:
+        ink = ((norm < 150) | (sat > 70)).astype(np.uint8)
+    # page edges of a photo (shadow, table top) are not pictures
+    ink[:, :int(0.05 * w)] = 0
+    ink[:, int(0.95 * w):] = 0
     for x0, y0, x1, y1 in text_boxes:
         pad = max(4, (y1 - y0) // 4)
         ink[max(0, y0 - pad):y1 + pad, max(0, x0 - pad):x1 + pad] = 0
     # thin rules (header/footer lines, table borders) are not pictures
     ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((41, 41), np.uint8))
-    n, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((61, 61), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
     out = []
     for i in range(1, n):
         x, y, bw, bh, area = (int(v) for v in stats[i])
-        if bw * bh < 0.012 * w * h or bw < 0.06 * w or bh < 0.04 * h:
+        if bw * bh < 0.006 * w * h or bw < 0.05 * w or bh < 0.03 * h:
             continue
-        if area < 0.15 * bw * bh:      # sparse speckle (bleed-through, dust)
+        if area < 0.2 * bw * bh:      # sparse speckle (bleed-through, dust)
+            continue
+        if ink[y:y + bh, x:x + bw].mean() < 0.06:
             continue
         out.append((x * k, y * k, (x + bw) * k, (y + bh) * k))
     # a picture covering most of the page: the whole page is the picture (a cover)
@@ -724,6 +926,10 @@ def fit_sizes(pages):
             size = l["fit"]
             if body and hb and l["hsize"] <= 1.25 * hb:
                 size = min(size, body)            # ordinary text: never above the body size
+                if len(l["text"]) > 25 and l["hsize"] >= 0.8 * hb:
+                    # a full-height text line read with extra scraps measures
+                    # too long: don't let it shrink far below its neighbours
+                    size = max(size, 0.85 * body)
             else:
                 size = min(size, 1.9 * l["hsize"])
             size = max(0.8 * l["hsize"], size) if not body else max(min(0.8 * body, size), size)

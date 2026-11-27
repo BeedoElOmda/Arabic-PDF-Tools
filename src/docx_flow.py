@@ -921,10 +921,10 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
         if page_ocr[pno] is not None:
             # scanned page: only its picture areas stay pictures (not the scan)
             for p in page_ocr[pno]:
-                if p[0] == "rule":
+                if p[0] in ("rule", "dots"):
                     bb = pymupdf.Rect(p[1:]) & page.rect
                     if bb.width > 0 and bb.height > 0:
-                        images.append(({"png": _solid_png(bb)}, bb))
+                        images.append(({"png": _solid_png(bb) if p[0] == "rule" else _dots_png(bb)}, bb))
                     continue
                 bb = pymupdf.Rect(p) & page.rect
                 if bb.width >= 12 and bb.height >= 12:
@@ -1084,6 +1084,24 @@ def _solid_png(bb):
     pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, w, h), False)
     pix.clear_with(0x20)
     return pix.tobytes("png")
+
+
+def _dots_png(bb):
+    """A dotted line picture (one dot every 3 pt) the size of bb."""
+    from PIL import Image, ImageDraw
+    sc = 4
+    w = max(4, int(bb.width * sc))
+    h = max(4, int(max(bb.height, 1.2) * sc))
+    im = Image.new("RGBA", (w, h), (255, 255, 255, 0))
+    dr = ImageDraw.Draw(im)
+    r = h / 2
+    x = r
+    while x < w:
+        dr.ellipse((x - r, 0, x + r, h - 1), fill=(60, 60, 60, 255))
+        x += 3 * sc
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
 
 
 def image_png(doc, page, info, bb):
