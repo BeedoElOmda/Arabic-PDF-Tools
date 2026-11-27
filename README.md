@@ -15,6 +15,7 @@ Many PDFs — especially ones exported from Microsoft Word or made on a Mac — 
 - **PDF → PowerPoint (editable):** each slide keeps the original look; every shape becomes one editable right-to-left text box.
 - **PDF → Word (editable):** books and reports become flowing right-to-left Word text with the original fonts, sizes, footnotes, page numbers, pictures and tables (one PDF page per Word page). Slide PDFs keep their layout.
 - **Repair Arabic in PDF:** writes a fixed copy of the PDF that any other converter can then read correctly.
+- **Scanned pages (OCR):** pages that are only a photo or scan (e.g. CamScanner PDFs) are read with Arabic OCR (Tesseract, offline). In Word each page keeps its printed lines, headings, rules, ruled tables and pictures, on the same number of pages; in PowerPoint the text becomes editable boxes over the cleaned page.
 
 It recovers letters the PDF lost (from the embedded fonts' own data and the document's vocabulary), reorders numbers, brackets and English words inside Arabic, and removes kashida and stray spaces.
 
@@ -64,7 +65,7 @@ bash packaging/build.sh        # outputs go to dist/
 
 | Folder | Contents |
 |---|---|
-| `src/` | The app (`ArabicPDFTools.pyw`) and converters: `fix_arabic_pdf.py` (text repair), `pdf2pptx.py`, `pdf2docx_arabic.py`, `docx_flow.py` |
+| `src/` | The app (`ArabicPDFTools.pyw`) and converters: `fix_arabic_pdf.py` (text repair), `pdf2pptx.py`, `pdf2docx_arabic.py`, `docx_flow.py`, `ocr_arabic.py` (OCR for scanned pages) |
 | `packaging/` | `build.sh`, NSIS scripts for the installer and the portable launcher |
 | `script-version/` | `Install.cmd` / `Uninstall.cmd` for the script version |
 
@@ -87,6 +88,9 @@ Arabic PDF Tools' own source code is MIT-licensed. The Windows packages bundle t
 | XlsxWriter, wrapt | BSD-2-Clause |
 | typing_extensions | PSF-2.0 |
 | Deprecated, termcolor | MIT |
+| [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) via [tesserocr](https://github.com/sirfz/tesserocr) | Apache-2.0 / MIT |
+| Tesseract language data ([tessdata_best](https://github.com/tesseract-ocr/tessdata_best) Arabic, [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) English) | Apache-2.0 |
+| [uharfbuzz](https://github.com/harfbuzz/uharfbuzz) (HarfBuzz text shaping, to size OCR text) | Apache-2.0 / MIT |
 | fire, packaging | Apache-2.0 (packaging: or BSD-2-Clause) |
 
 Because the packages include PyMuPDF, the packages as a whole are distributed under the terms of the GNU AGPL-3.0; the complete source code is this repository.

@@ -19,7 +19,10 @@ PY_SHA256="${PY_SHA256:-}"   # optional: set to verify the download
 WHEELS=(pymupdf==2.0 python-pptx==1.0.2 python-docx==1.2.0 pdf2docx==0.5.13 pikepdf==10.16.0
         pillow==12.3.0 fonttools==4.66.1 numpy==2.5.3 opencv-python-headless==5.0.0.93 lxml==6.1.3
         typing_extensions==4.16.0 XlsxWriter==3.2.9 Deprecated==3.0.1 wrapt==2.5.2 packaging==26.3
-        fire==0.7.1 termcolor==3.3.0)
+        fire==0.7.1 termcolor==3.3.0 tesserocr==2.13.0 uharfbuzz==0.57.0)
+# Arabic OCR models (Tesseract): best-quality Arabic, fast English
+TESSDATA_ARA="https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/main/ara.traineddata"
+TESSDATA_ENG="https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata"
 
 echo "== Arabic PDF Tools $VERSION"
 rm -rf "$WORK" "$DIST"
@@ -53,6 +56,10 @@ echo "== App"
 mkdir -p "$STAGE/app"
 cp "$ROOT"/src/*.py "$ROOT"/src/*.pyw "$ROOT"/src/icon.ico "$STAGE/app/"
 echo "$VERSION" > "$STAGE/app/version.txt"
+echo "== OCR models"
+mkdir -p "$STAGE/app/tessdata"
+curl -sSfL -o "$STAGE/app/tessdata/ara.traineddata" "$TESSDATA_ARA"
+curl -sSfL -o "$STAGE/app/tessdata/eng.traineddata" "$TESSDATA_ENG"
 
 # --- 4. installer + portable launcher ------------------------------------------
 echo "== Installer"
@@ -73,6 +80,7 @@ echo "== Script version"
 S="$WORK/script/Arabic-PDF-Tools"
 mkdir -p "$S"
 cp "$ROOT"/src/*.py "$ROOT"/script-version/* "$S/"
+cp -r "$STAGE/app/tessdata" "$S/"
 ( cd "$WORK/script" && zip -q -r "$DIST/Arabic-PDF-Tools-Script-$VERSION.zip" Arabic-PDF-Tools )
 
 # the launcher exe on its own too (so it can be signed separately)

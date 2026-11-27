@@ -55,6 +55,15 @@ def convert_one(mode, path, pptx_images=False):
     raise ValueError(mode)
 
 
+def set_ocr_progress(cb):
+    """Scanned pages are read with OCR (a few seconds each): show which page."""
+    try:
+        import ocr_arabic
+        ocr_arabic.PROGRESS = cb
+    except Exception:
+        pass
+
+
 def open_path(p):
     try:
         os.startfile(p)          # Windows
@@ -217,6 +226,8 @@ class App:
         for i, f in enumerate(files):
             name = os.path.basename(f)
             self.set_status(f"Converting {i + 1} of {len(files)} to {label}: {name}", i)
+            set_ocr_progress(lambda m, i=i, name=name: self.set_status(
+                f"Converting {i + 1} of {len(files)} to {label}: {name} - {m}", i))
             try:
                 out, n = convert_one(mode, f, pics)
                 ok.append(out)
@@ -280,6 +291,8 @@ class Quick:
             name = os.path.basename(path)
             self.root.after(0, lambda i=i, name=name: (
                 self.msg.configure(text=f"Converting to {label}: {name}"), self.prog.configure(value=i)))
+            set_ocr_progress(lambda m, name=name: self.root.after(
+                0, lambda: self.msg.configure(text=f"Converting to {label}: {name}\n{m}")))
             try:
                 out, _n = convert_one(self.mode, path)
                 self.out.append(out)

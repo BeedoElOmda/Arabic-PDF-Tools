@@ -547,7 +547,11 @@ def write_paragraph(doc_or_cell, p, expand_sup=True):
     line_size = p["size"]
     for li, ln in enumerate(p["lines"]):
         if li:
-            par.add_run(" ")
+            if p.get("keep_lines"):
+                from docx.enum.text import WD_BREAK
+                par.add_run().add_break(WD_BREAK.LINE)
+            else:
+                par.add_run(" ")
         runs = [[t, st] for t, st in ln["runs"]]
         # one space at most between words; no padding at line ends (justification spaces)
         for r in runs:
@@ -780,7 +784,7 @@ def is_page_number(ln, page_h):
         re.fullmatch(r"[\s\-–—|]*[\d٠-٩]{1,4}[\s\-–—|]*", ln["text"]) is not None
 
 
-def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=None):
+def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=None, progress=None):
     """Build the flowing .docx. Returns number of pages.
 
     font_coverage: {font name: share of its used glyphs traceable to letters}
@@ -819,8 +823,31 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
 
     # text area: from all pages' text extents (robust against odd pages)
     lefts, rights, tops, bottoms = [], [], [], []
-    page_lines, page_tables = [], []
-    for page in src:
+    page_lines, page_tables, page_ocr = [], [], []
+    try:
+        import ocr_arabic
+        can_ocr = ocr_arabic.available()
+    except Exception:
+        can_ocr = False
+    for pno, page in enumerate(src):
+        if can_ocr and ocr_arabic.is_scanned(page):
+            # a photo/scan of a page: read it with OCR
+            cb = progress or getattr(ocr_arabic, "PROGRESS", None)
+            if cb:
+                cb("OCR page %d of %d ..." % (pno + 1, src.page_count))
+            try:
+                lines, pics = ocr_arabic.ocr_page(page)
+            except Exception:
+                lines, pics = [], [(0, 0, page.rect.width, page.rect.height)]
+            page_tables.append([p[1] for p in pics if p[0] == "table"])
+            page_lines.append(lines)
+            page_ocr.append([p for p in pics if p[0] != "table"])
+            for l in lines:
+                if len(l["text"]) > 40:
+                    lefts.append(l["x0"]); rights.append(l["x1"])
+                tops.append(l["top"]); bottoms.append(l["bottom"])
+            continue
+        page_ocr.append(None)
         tables = []
         try:
             found = page.find_tables().tables
@@ -842,20 +869,32 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
 
     resolve_unknowns(page_lines, unknown_guesses or {})
     resolve_doubtful_spaces(page_lines)
+    ocr_pages = sum(1 for p in page_ocr if p is not None)
+    if ocr_pages:
+        ocr_arabic.fit_sizes([ls for ls, p in zip(page_lines, page_ocr) if p is not None])
 
     def pct(v, q, dflt):
         v = sorted(v)
         return v[int(q * (len(v) - 1))] if v else dflt
 
-    left = pct(lefts, 0.1, 56.0)
-    right = pct(rights, 0.9, first.width - 56.0)
+    if ocr_pages >= 0.5 * src.page_count:
+        # scans: lines keep their breaks, so the text area must hold the widest
+        left = pct(lefts, 0.02, 56.0) - 2
+        right = pct(rights, 0.98, first.width - 56.0) + 2
+    else:
+        left = pct(lefts, 0.1, 56.0)
+        right = pct(rights, 0.9, first.width - 56.0)
     sec.left_margin = Pt(max(18, left - 4))
     sec.right_margin = Pt(max(18, first.width - right - 4))
     sec.top_margin = Pt(max(18, min(pct(tops, 0.02, 56), 90) - 6))
     # text area ends low (where page numbers were) so dense pages have room to spare
     sec.bottom_margin = Pt(max(30, min(first.height - pct(bottoms, 0.98, first.height - 56) - 6, 42)))
     sec.footer_distance = Pt(14)
-    add_page_number(sec)
+    if ocr_pages < 0.5 * src.page_count:
+        add_page_number(sec)      # scanned books keep their own printed page numbers
+    else:
+        # no footer: the text area may run down to where the scan's text ends
+        sec.bottom_margin = Pt(max(14, min(first.height - pct(bottoms, 0.995, first.height - 30) - 4, 30)))
     if src.page_count and any(ARABIC.search(l["text"]) for ls in page_lines for l in ls):
         sp = sec._sectPr
         bidi = sp.makeelement(_q("bidi"), {})
@@ -879,8 +918,19 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
 
         # images: placed behind the text at their exact page position
         images = []
+        if page_ocr[pno] is not None:
+            # scanned page: only its picture areas stay pictures (not the scan)
+            for p in page_ocr[pno]:
+                if p[0] == "rule":
+                    bb = pymupdf.Rect(p[1:]) & page.rect
+                    if bb.width > 0 and bb.height > 0:
+                        images.append(({"png": _solid_png(bb)}, bb))
+                    continue
+                bb = pymupdf.Rect(p) & page.rect
+                if bb.width >= 12 and bb.height >= 12:
+                    images.append(({"xref": 0, "dpi": 200}, bb))
         try:
-            for info in page.get_image_info(xrefs=True):
+            for info in ([] if page_ocr[pno] is not None else page.get_image_info(xrefs=True)):
                 bb = pymupdf.Rect(info["bbox"]) & page.rect
                 if bb.width < 12 or bb.height < 12:
                     continue
@@ -906,6 +956,8 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
             items.append((t.bbox[1], "table", t))
 
         for p in build_paragraphs(flow, left, right):
+            if page_ocr[pno] is not None:
+                p["keep_lines"] = True        # OCR: keep the printed line breaks (same pages as the book)
             items.append((p["lines"][0]["top"], "para", p))
         items.sort(key=lambda it: it[0])
 
@@ -1024,9 +1076,21 @@ def tiny_paragraph(d):
     return par
 
 
+def _solid_png(bb):
+    """A small black bar picture (a printed rule), stretched to bb when placed."""
+    import pymupdf
+    w = max(1, min(400, int(bb.width * 2)))
+    h = max(1, min(400, int(bb.height * 2)))
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, w, h), False)
+    pix.clear_with(0x20)
+    return pix.tobytes("png")
+
+
 def image_png(doc, page, info, bb):
     """The picture itself (with transparency), without any text drawn over it."""
     import pymupdf
+    if info.get("png"):
+        return info["png"]
     xref = info.get("xref") or 0
     if xref > 0:
         try:
@@ -1043,7 +1107,7 @@ def image_png(doc, page, info, bb):
         except Exception:
             pass
     try:
-        return page.get_pixmap(clip=bb, dpi=150).tobytes("png")
+        return page.get_pixmap(clip=bb, dpi=info.get("dpi", 150)).tobytes("png")
     except Exception:
         return None
 

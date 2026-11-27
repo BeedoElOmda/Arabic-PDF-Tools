@@ -2,7 +2,7 @@
 setlocal EnableDelayedExpansion
 title Arabic PDF Tools (PowerPoint + Word) - by Beedo El-Omda
 echo.
-echo  Installing Arabic PDF Tools 1.3.3: "PDF to PPTX" and "PDF to Word"
+echo  Installing Arabic PDF Tools 1.4.0: "PDF to PPTX" and "PDF to Word"
 echo  by Beedo El-Omda
 echo.
 
@@ -31,9 +31,9 @@ if not defined PY (
 echo  [1/3] Using Python: !PY!
 
 rem ---- 2. Libraries --------------------------------------------------------
-echo  [2/3] Installing libraries (PyMuPDF, python-pptx, python-docx, pdf2docx, pikepdf, Pillow, fontTools)...
+echo  [2/3] Installing libraries (PyMuPDF, python-pptx, python-docx, pdf2docx, pikepdf, Pillow, fontTools, Tesseract OCR)...
 rem exact versions this tool was tested with (core libraries only, no AI extras)
-"!PY!" -m pip install --user --quiet --no-deps pymupdf==2.0 python-pptx==1.0.2 python-docx==1.2.0 pdf2docx==0.5.13 pikepdf==10.16.0 pillow==12.3.0 fonttools==4.66.1 numpy==2.5.3 opencv-python-headless==5.0.0.93 lxml==6.1.3 typing_extensions==4.16.0 XlsxWriter==3.2.9 Deprecated==3.0.1 wrapt==2.5.2 packaging==26.3 fire==0.7.1 termcolor==3.3.0
+"!PY!" -m pip install --user --quiet --no-deps pymupdf==2.0 python-pptx==1.0.2 python-docx==1.2.0 pdf2docx==0.5.13 pikepdf==10.16.0 pillow==12.3.0 fonttools==4.66.1 numpy==2.5.3 opencv-python-headless==5.0.0.93 lxml==6.1.3 typing_extensions==4.16.0 XlsxWriter==3.2.9 Deprecated==3.0.1 wrapt==2.5.2 packaging==26.3 fire==0.7.1 termcolor==3.3.0 tesserocr==2.13.0 uharfbuzz==0.57.0
 if errorlevel 1 ( echo  Library install failed - check internet connection. & pause & exit /b 1 )
 
 rem ---- 3. Copy scripts and add Send To entry -------------------------------
@@ -44,6 +44,8 @@ copy /y "%~dp0fix_arabic_pdf.py" "%APPDIR%\fix_arabic_pdf.py" >nul
 copy /y "%~dp0pdf2docx_arabic.py" "%APPDIR%\pdf2docx_arabic.py" >nul
 copy /y "%~dp0docx_flow.py" "%APPDIR%\docx_flow.py" >nul
 copy /y "%~dp0arabic_common_words.py" "%APPDIR%\arabic_common_words.py" >nul
+copy /y "%~dp0ocr_arabic.py" "%APPDIR%\ocr_arabic.py" >nul
+xcopy /e /i /y /q "%~dp0tessdata" "%APPDIR%\tessdata" >nul
 copy /y "%~dp0Uninstall.cmd" "%APPDIR%\Uninstall.cmd" >nul
 del "%SENDTO%\PDF to PPTX (Arabic-safe).lnk" 2>nul
 

@@ -495,9 +495,27 @@ def convert(pdf_path, image_only=False):
 
     # first pass: text lines of every page, so letters the PDF lost and doubtful
     # spaces can be settled with the whole document's vocabulary
-    page_rects, page_lines = [], []
+    page_rects, page_lines, page_ocr = [], [], {}
+    try:
+        import ocr_arabic
+        can_ocr = ocr_arabic.available()
+    except Exception:
+        can_ocr = False
     if not image_only:
         for pno, page in enumerate(doc):
+            if can_ocr and ocr_arabic.is_scanned(page):
+                # a photo/scan of a page: read it with OCR
+                cb = getattr(ocr_arabic, "PROGRESS", None)
+                if cb:
+                    cb("OCR page %d of %d ..." % (pno + 1, doc.page_count))
+                try:
+                    lines, pics = ocr_arabic.ocr_page(page)
+                except Exception:
+                    lines, pics = [], []
+                page_ocr[pno] = (lines, pics)
+                page_rects.append([])
+                page_lines.append(lines)
+                continue
             rects = shape_rects(page)
             try:
                 rects += image_rects(doc, pno)       # framed boxes that are part of a picture
@@ -517,7 +535,12 @@ def convert(pdf_path, image_only=False):
         rects = page_rects[pno]
         rows, keep = engine_rows(page_lines[pno])
         boxes = group_boxes(rows, rects)
-        bg = background_png(doc, pno, keep)
+        if pno in page_ocr:
+            # scan: the page picture with the recognised text painted out
+            bg = ocr_arabic.clean_background(page, page_lines[pno], page_ocr[pno][1], dpi=DPI) \
+                or page.get_pixmap(dpi=DPI).tobytes("png")
+        else:
+            bg = background_png(doc, pno, keep)
         slide.shapes.add_picture(io.BytesIO(bg), 0, 0, prs.slide_width, prs.slide_height)
         for box in boxes:
             add_box(slide, box, k)
