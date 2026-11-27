@@ -9,6 +9,7 @@ Text order is rebuilt from glyph positions (not from the PDF's text order),
 which fixes punctuation, brackets, numbers and English words inside Arabic.
 """
 import io
+import math
 import os
 import re
 import unicodedata
@@ -830,6 +831,13 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
     except Exception:
         can_ocr = False
     for pno, page in enumerate(src):
+        if can_ocr and ocr_arabic.is_scanned(page) and src.page_count >= 3 and pno in (0, src.page_count - 1) \
+                and all(ocr_arabic.is_scanned(src[q]) for q in (0, src.page_count - 1)):
+            # front and back cover of a scanned book: kept as they are
+            page_tables.append([])
+            page_lines.append([])
+            page_ocr.append([(0, 0, page.rect.width, page.rect.height)])
+            continue
         if can_ocr and ocr_arabic.is_scanned(page):
             # a photo/scan of a page: read it with OCR
             cb = progress or getattr(ocr_arabic, "PROGRESS", None)
@@ -871,7 +879,9 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
     resolve_doubtful_spaces(page_lines)
     ocr_pages = sum(1 for p in page_ocr if p is not None)
     if ocr_pages:
-        ocr_arabic.fit_sizes([ls for ls, p in zip(page_lines, page_ocr) if p is not None])
+        scans = [ls for ls, p in zip(page_lines, page_ocr) if p is not None]
+        ocr_arabic.correct_pages(scans)
+        ocr_arabic.fit_sizes(scans)
 
     def pct(v, q, dflt):
         v = sorted(v)
@@ -905,6 +915,21 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
             sp.append(bidi)
 
     usable = (first.width - left - (first.width - right))
+    if ocr_pages:
+        # a scanned line reaching past the text area (a skewed photo) must
+        # still fit on one line in Word: shrink it to the room there is
+        for ls, pz in zip(page_lines, page_ocr):
+            if pz is None:
+                continue
+            for l in ls:
+                need = l["x1"] - l["x0"]
+                room = min(l["x1"], right) - max(l["x0"], left)
+                if need > 0 and room < need:
+                    f = max(0.6, room / need)
+                    for r in l["runs"]:
+                        st = r[1]
+                        r[1] = (st[0], max(6.0, math.floor(st[1] * f * 2) / 2), st[2], st[3], st[4])
+                    l["size"] = max(6.0, math.floor(l["size"] * f * 2) / 2)
     top_y = sec.top_margin.pt
     ratios = []
     for ls in page_lines:
@@ -921,6 +946,11 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
         if page_ocr[pno] is not None:
             # scanned page: only its picture areas stay pictures (not the scan)
             for p in page_ocr[pno]:
+                if p[0] == "img":
+                    bb = pymupdf.Rect(p[1:5]) & page.rect
+                    if bb.width >= 6 and bb.height >= 6:
+                        images.append(({"png": p[5]}, pymupdf.Rect(p[1:5])))
+                    continue
                 if p[0] in ("rule", "dots"):
                     bb = pymupdf.Rect(p[1:]) & page.rect
                     if bb.width > 0 and bb.height > 0:
@@ -981,7 +1011,10 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
                 last_par = write_paragraph(d, obj)
                 first_par = first_par or last_par
             elif kind == "table":
-                add_table(d, page, obj, lines, usable, ratio)
+                if hasattr(obj, "pix_rows"):
+                    add_ocr_table(d, obj, lines)           # scanned table: same place, same grid
+                else:
+                    add_table(d, page, obj, lines, usable, ratio)
                 prev_bottom = max(prev_bottom, obj.bbox[3])
                 last_par = None
         if images:
@@ -1000,6 +1033,95 @@ def convert(pdf_bytes, out_path, expand, font_coverage=None, unknown_guesses=Non
     d.core_properties.last_modified_by = "Beedo El-Omda"
     d.save(out_path)
     return src.page_count
+
+
+def add_ocr_table(d, t, lines):
+    """A ruled table read from a scan, placed exactly where it is printed:
+    the same columns, row heights and grid; each cell holds its own lines.
+    Rows with fewer cells (merged cells) span the columns they cover."""
+    from docx.shared import Pt
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    tw = lambda v: str(int(round(v * 20)))
+    x0, y0, x1, y1 = t.bbox
+    # column edges = every distinct cell edge
+    edges = sorted({round(c[0], 1) for r in t.rows for c in r.cells} | {round(c[2], 1) for r in t.rows for c in r.cells})
+    merged = []
+    for e in edges:
+        if not merged or e - merged[-1] > 3:
+            merged.append(e)
+    edges = merged
+    ncol = max(1, len(edges) - 1)
+    table = d.add_table(rows=len(t.rows), cols=ncol)
+    table.style = None
+    tbl = table._tbl
+    tblPr = tbl.tblPr
+    # floating at the printed position, right to left (first column on the right)
+    pos = tblPr.makeelement(_q("tblpPr"), {_q("leftFromText"): "0", _q("rightFromText"): "0",
+                                              _q("vertAnchor"): "page", _q("horzAnchor"): "page",
+                                              _q("tblpX"): tw(x0), _q("tblpY"): tw(y0)})
+    tblPr.insert(0, pos)
+    tblPr.append(tblPr.makeelement(_q("bidiVisual"), {}))
+    borders = tblPr.makeelement(_q("tblBorders"), {})
+    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        borders.append(borders.makeelement(_q(side), {_q("val"): "single", _q("sz"): "4",
+                                                      _q("space"): "0", _q("color"): "808080"}))
+    tblPr.append(borders)
+    layout = tblPr.makeelement(_q("tblLayout"), {_q("type"): "fixed"})
+    tblPr.append(layout)
+    mar = tblPr.makeelement(_q("tblCellMar"), {})
+    for side in ("top", "left", "bottom", "right"):
+        mar.append(mar.makeelement(_q(side), {_q("w"): "30", _q("type"): "dxa"}))
+    tblPr.append(mar)
+    from pdf2docx_arabic import sort_children
+    sort_children(tblPr, ["tblStyle", "tblpPr", "tblOverlap", "bidiVisual", "tblStyleRowBandSize",
+                          "tblStyleColBandSize", "tblW", "jc", "tblCellSpacing", "tblInd", "tblBorders",
+                          "shd", "tblLayout", "tblCellMar", "tblLook"])
+    # columns right to left
+    widths = [edges[i + 1] - edges[i] for i in range(ncol)][::-1]
+    grid = tbl.tblGrid
+    for gc, wv in zip(grid.findall(_q("gridCol")), widths):
+        gc.set(_q("w"), tw(wv))
+    for ri, row in enumerate(t.rows):
+        tr = table.rows[ri]
+        trPr = tr._tr.get_or_add_trPr()
+        trPr.append(trPr.makeelement(_q("trHeight"), {_q("val"): tw(row.cells[0][3] - row.cells[0][1]),
+                                                       _q("hRule"): "exact"}))
+        # which grid columns each printed cell covers (right to left)
+        spans = []
+        for c in sorted(row.cells, key=lambda c: -c[2]):
+            right = min(range(len(edges)), key=lambda i: abs(edges[i] - c[2]))
+            left = min(range(len(edges)), key=lambda i: abs(edges[i] - c[0]))
+            spans.append((ncol - right, max(1, right - left), c))
+        cells = tr.cells
+        for start, span, c in spans:
+            if start < 0 or start >= ncol:
+                continue
+            cell = cells[start]
+            if span > 1 and start + span - 1 < ncol:
+                cell = cell.merge(cells[start + span - 1])
+            cell.width = Pt(c[2] - c[0])
+            inside = [l for l in lines if c[0] - 2 <= (l["x0"] + l["x1"]) / 2 <= c[2] + 2
+                      and c[1] - 2 <= (l["top"] + l["bottom"]) / 2 <= c[3] + 2]
+            inside.sort(key=lambda l: l["y"])
+            par = cell.paragraphs[0]
+            for li, l in enumerate(inside):
+                if li:
+                    par = cell.add_paragraph()
+                pf = par.paragraph_format
+                pf.space_before = pf.space_after = Pt(0)
+                pf.line_spacing = 1.0
+                if l["rtl"]:
+                    ppr = par._p.get_or_add_pPr()
+                    ppr.append(ppr.makeelement(_q("bidi"), {}))
+                cx = (l["x0"] + l["x1"]) / 2
+                centred = abs(cx - (c[0] + c[2]) / 2) < 0.12 * (c[2] - c[0])
+                pf.alignment = WD_ALIGN_PARAGRAPH.CENTER if centred else WD_ALIGN_PARAGRAPH.LEFT
+                for text, st in l["runs"]:
+                    add_run(par, text, st, l["size"])
+                from pdf2docx_arabic import sort_children as sc, PPR_ORDER
+                sc(par._p.get_or_add_pPr(), PPR_ORDER)
+    # a paragraph after the table to anchor it
+    return table
 
 
 def add_page_number(sec):

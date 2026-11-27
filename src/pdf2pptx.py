@@ -523,6 +523,8 @@ def convert(pdf_path, image_only=False):
                 pass
             page_rects.append(rects)
             page_lines.append(engine_lines(page, rects, expand))
+        if page_ocr:
+            ocr_arabic.correct_pages([page_lines[i] for i in page_ocr])
         docx_flow.resolve_unknowns(page_lines, guesses)
         docx_flow.resolve_doubtful_spaces(page_lines)
 
